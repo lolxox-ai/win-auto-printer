@@ -3,16 +3,15 @@ PrintWatcher - Automatic File Print & Move Monitor
 A Windows application that watches a folder and automatically prints
 new files with selected extensions, then moves them to an output folder.
 
-Fixes applied:
-  - File stability check now handles PermissionError/locked files and ignores size=0
-  - Existing files in the watch folder are scanned when monitoring starts
-  - Manual "Scan Now" button added
-  - ShellExecute uses SW_SHOWMINIMIZED (2) instead of SW_HIDE (0)
-  - config.json read/write uses explicit UTF-8 encoding (Chinese path support)
-  - Log font uses Microsoft YaHei for full Chinese character display
-  - Optional[Observer] replaces X|Y union syntax (Python 3.8/3.9 compat)
-  - on_moved handler added to catch drag-and-drop from other drives
-  - Log file written to disk next to the .exe for post-session review
+Changelog:
+  v1 - Initial release
+  v2 - Fix: stability check handles locked files; scan existing files on start;
+       ShellExecute SW_SHOWMINIMIZED; UTF-8 config; CJK log font; on_moved handler;
+       disk log file; Optional[Observer] type hint
+  v3 - Fix: switch to 'printto' verb (printer name passed directly, no SetDefaultPrinter
+       race condition); failed files moved to error subfolder with timestamp prefix;
+       _failed_paths set prevents infinite re-detection loop; post-print wait spinbox
+       (5-60 s, default 15 s); removed on_modified (caused retry loop)
 """
 
 import os
@@ -23,6 +22,7 @@ import shutil
 import logging
 import threading
 from typing import Optional
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext
 
@@ -44,9 +44,10 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-APP_NAME = "PrintWatcher"
+APP_NAME    = "PrintWatcher"
+APP_VERSION = "v3"
 
-# Resolve base dir: works both for .py and PyInstaller --onefile .exe
+# Resolve base dir: works for both .py and PyInstaller --onefile .exe
 if getattr(sys, "frozen", False):
     _BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -54,6 +55,9 @@ else:
 
 CONFIG_FILE = os.path.join(_BASE_DIR, "config.json")
 LOG_FILE    = os.path.join(_BASE_DIR, "printwatcher.log")
+
+# Error subfolder name (created inside output_folder)
+ERROR_FOLDER_NAME = "print_errors"
 
 DEFAULT_EXTENSIONS = {
     "pdf":  True,
@@ -67,47 +71,46 @@ DEFAULT_EXTENSIONS = {
 }
 
 FILE_STABLE_POLL_INTERVAL = 0.5   # seconds between size checks
-FILE_STABLE_TIMEOUT       = 60    # seconds before giving up waiting for stability
-FILE_STABLE_CHECKS        = 4     # consecutive identical-size checks required
-FILE_INITIAL_WAIT         = 2.0   # seconds to wait before starting stability poll
-MIN_FILE_SIZE             = 1     # bytes — ignore size=0 as "stable"
+FILE_STABLE_TIMEOUT       = 60    # seconds before giving up
+FILE_STABLE_CHECKS        = 4     # consecutive same-size polls required
+FILE_INITIAL_WAIT         = 2.0   # seconds before starting stability poll
+MIN_FILE_SIZE             = 1     # bytes — size=0 is not considered stable
 
-SW_SHOWMINIMIZED = 2              # Windows ShowCmd: show minimised (allows app to init)
+SW_SHOWMINIMIZED = 2              # Windows ShowCmd constant
+
+DEFAULT_POST_PRINT_WAIT   = 15    # seconds to wait after print before moving
+MIN_POST_PRINT_WAIT       = 5
+MAX_POST_PRINT_WAIT       = 60
 
 # ---------------------------------------------------------------------------
-# Logging — GUI handler + rotating file handler
+# Logging
 # ---------------------------------------------------------------------------
 logger = logging.getLogger(APP_NAME)
 logger.setLevel(logging.DEBUG)
 
-# File handler (UTF-8 so Chinese paths are preserved)
 _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
 _file_handler.setLevel(logging.DEBUG)
 _file_handler.setFormatter(
     logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s",
-                      datefmt="%Y-%m-%d %H:%M:%S")
-)
+                      datefmt="%Y-%m-%d %H:%M:%S"))
 logger.addHandler(_file_handler)
 
-# Stream handler (stderr, visible when running from console)
 _stream_handler = logging.StreamHandler()
 _stream_handler.setLevel(logging.DEBUG)
 _stream_handler.setFormatter(
-    logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-)
+    logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
 logger.addHandler(_stream_handler)
 
 
 class GuiLogHandler(logging.Handler):
-    """Logging handler that pushes records into a tkinter ScrolledText widget."""
+    """Pushes log records into a tkinter ScrolledText widget (thread-safe)."""
 
-    def __init__(self, text_widget: scrolledtext.ScrolledText):
+    def __init__(self, widget: scrolledtext.ScrolledText):
         super().__init__()
-        self.widget = text_widget
+        self.widget = widget
         self.setFormatter(
             logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s",
-                              datefmt="%H:%M:%S")
-        )
+                              datefmt="%H:%M:%S"))
 
     def emit(self, record):
         msg = self.format(record) + "\n"
@@ -124,19 +127,15 @@ class GuiLogHandler(logging.Handler):
 
 
 # ---------------------------------------------------------------------------
-# Print & Move logic
+# File stability
 # ---------------------------------------------------------------------------
 
 def wait_for_file_stable(path: str) -> bool:
     """
-    Wait until the file:
-      1. Exists and is readable (not locked)
-      2. Has size > 0
-      3. Has not changed size for FILE_STABLE_CHECKS consecutive polls
-
+    Wait until the file exists, is non-empty, is unlocked, and its size
+    has not changed for FILE_STABLE_CHECKS consecutive polls.
     Returns True when stable, False on timeout.
     """
-    # Give the OS an initial moment before we start polling
     time.sleep(FILE_INITIAL_WAIT)
 
     stable_count = 0
@@ -144,51 +143,46 @@ def wait_for_file_stable(path: str) -> bool:
     deadline     = time.time() + FILE_STABLE_TIMEOUT
 
     while time.time() < deadline:
-        # ---- Check existence ----
         if not os.path.exists(path):
-            logger.debug(f"Waiting: file not yet visible: {os.path.basename(path)}")
+            logger.debug(f"Waiting — not yet visible: {os.path.basename(path)}")
             time.sleep(FILE_STABLE_POLL_INTERVAL)
             stable_count = 0
             continue
 
-        # ---- Try to get size (file may be locked) ----
         try:
             size = os.path.getsize(path)
         except PermissionError:
-            logger.debug(f"Waiting: file locked (PermissionError): {os.path.basename(path)}")
+            logger.debug(f"Waiting — locked (PermissionError): {os.path.basename(path)}")
             time.sleep(FILE_STABLE_POLL_INTERVAL)
             stable_count = 0
             continue
         except OSError as exc:
-            logger.debug(f"Waiting: OSError ({exc}): {os.path.basename(path)}")
+            logger.debug(f"Waiting — OSError ({exc}): {os.path.basename(path)}")
             time.sleep(FILE_STABLE_POLL_INTERVAL)
             stable_count = 0
             continue
 
-        # ---- Ignore empty files — still being created ----
         if size < MIN_FILE_SIZE:
-            logger.debug(f"Waiting: file is empty: {os.path.basename(path)}")
+            logger.debug(f"Waiting — empty file: {os.path.basename(path)}")
             time.sleep(FILE_STABLE_POLL_INTERVAL)
             stable_count = 0
             last_size = size
             continue
 
-        # ---- Check for size stability ----
         if size == last_size:
             stable_count += 1
             logger.debug(
-                f"Stability check {stable_count}/{FILE_STABLE_CHECKS} "
-                f"({size} bytes): {os.path.basename(path)}"
-            )
+                f"Stability {stable_count}/{FILE_STABLE_CHECKS} "
+                f"({size} bytes): {os.path.basename(path)}")
             if stable_count >= FILE_STABLE_CHECKS:
-                # Final check: try to open the file to confirm it's not locked
+                # Confirm the file is readable (not locked)
                 try:
                     with open(path, "rb"):
                         pass
                     logger.debug(f"File stable and readable: {os.path.basename(path)}")
                     return True
                 except PermissionError:
-                    logger.debug(f"File size stable but still locked — waiting: {os.path.basename(path)}")
+                    logger.debug(f"Size stable but still locked — retrying: {os.path.basename(path)}")
                     stable_count = 0
         else:
             stable_count = 0
@@ -200,109 +194,164 @@ def wait_for_file_stable(path: str) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Printing
+# ---------------------------------------------------------------------------
+
 def print_file(path: str, printer_name: str) -> bool:
     """
-    Print a file using Windows ShellExecute with verb 'print'.
-    Temporarily sets the selected printer as the system default so that
-    the launched application sends the job to the right destination.
+    Print a file to the specified printer.
 
-    Returns True if ShellExecute reports success (return value > 32).
+    Strategy (in order):
+      1. 'printto' verb — passes printer name directly as ShellExecute parameter.
+         This avoids the SetDefaultPrinter race condition and works reliably with
+         network UNC printers.
+      2. Fallback: 'print' verb + SetDefaultPrinter — kept as last resort for
+         applications that don't support 'printto'.
+
+    Returns True if a strategy succeeds (ShellExecute return > 32).
     """
     if not WIN32_OK:
         logger.error("pywin32 not available — cannot print.")
         return False
 
+    workdir = os.path.dirname(path)
+    name    = os.path.basename(path)
+
+    # ---- Strategy 1: 'printto' verb ----
     try:
-        original_printer = win32print.GetDefaultPrinter()
-
-        # Temporarily redirect default printer
-        if printer_name and printer_name != original_printer:
-            logger.debug(f"Switching default printer: {original_printer} → {printer_name}")
-            win32print.SetDefaultPrinter(printer_name)
-
-        logger.info(f"Sending to printer [{printer_name}]: {os.path.basename(path)}")
-
+        logger.info(f"Trying 'printto' → [{printer_name}]: {name}")
         ret = win32api.ShellExecute(
-            0,                        # hwnd
-            "print",                  # verb
-            path,                     # file  (Unicode path — Python 3 str is wide)
-            None,                     # params
-            os.path.dirname(path),    # working directory
-            SW_SHOWMINIMIZED,         # nShowCmd: minimised so user sees it, app can init
+            0,
+            "printto",
+            path,
+            f'"{printer_name}"',   # printer name as parameter
+            workdir,
+            SW_SHOWMINIMIZED,
+        )
+        if ret > 32:
+            logger.info(f"'printto' succeeded (ret={ret}): {name}")
+            return True
+        logger.warning(f"'printto' returned {ret} for {name} — trying fallback.")
+    except Exception as exc:
+        logger.warning(f"'printto' raised exception for {name}: {exc} — trying fallback.")
+
+    # ---- Strategy 2: 'print' verb + SetDefaultPrinter fallback ----
+    try:
+        original = win32print.GetDefaultPrinter()
+        switched = False
+        if printer_name and printer_name != original:
+            logger.debug(f"SetDefaultPrinter: {original} → {printer_name}")
+            win32print.SetDefaultPrinter(printer_name)
+            switched = True
+
+        logger.info(f"Trying 'print' verb fallback → [{printer_name}]: {name}")
+        ret = win32api.ShellExecute(
+            0,
+            "print",
+            path,
+            None,
+            workdir,
+            SW_SHOWMINIMIZED,
         )
 
-        # Restore original default printer
-        if printer_name and printer_name != original_printer:
-            win32print.SetDefaultPrinter(original_printer)
-            logger.debug(f"Restored default printer: {original_printer}")
+        if switched:
+            win32print.SetDefaultPrinter(original)
+            logger.debug(f"Restored default printer: {original}")
 
         if ret > 32:
-            logger.info(f"Print job submitted successfully: {os.path.basename(path)}")
+            logger.info(f"'print' fallback succeeded (ret={ret}): {name}")
             return True
         else:
             logger.error(
-                f"ShellExecute returned {ret} (error code) for: {path}\n"
+                f"'print' fallback returned {ret} for {name}.\n"
                 f"  Common codes: 2=file not found, 3=path not found, "
-                f"5=access denied, 31=no association"
+                f"5=access denied, 31=no association/device error"
             )
             return False
 
     except Exception as exc:
-        logger.error(f"Print exception for '{os.path.basename(path)}': {exc}")
-        return False
-
-
-def move_file(src: str, dest_folder: str) -> bool:
-    """
-    Move src into dest_folder.
-    Handles name collisions by appending _1, _2, … suffix.
-    Fully supports Unicode/Chinese paths.
-    """
-    try:
-        basename    = os.path.basename(src)
-        name, ext   = os.path.splitext(basename)
-        dest        = os.path.join(dest_folder, basename)
-        counter     = 1
-
-        while os.path.exists(dest):
-            dest = os.path.join(dest_folder, f"{name}_{counter}{ext}")
-            counter += 1
-
-        shutil.move(src, dest)
-        logger.info(f"Moved: {basename} → {dest_folder}")
-        return True
-
-    except Exception as exc:
-        logger.error(f"Move failed for '{os.path.basename(src)}': {exc}")
+        logger.error(f"'print' fallback exception for '{name}': {exc}")
         return False
 
 
 # ---------------------------------------------------------------------------
-# Watchdog event handler
+# File move helpers
+# ---------------------------------------------------------------------------
+
+def _unique_dest(dest_folder: str, basename: str) -> str:
+    """Return a unique destination path, appending _1/_2/… on collision."""
+    name, ext = os.path.splitext(basename)
+    dest      = os.path.join(dest_folder, basename)
+    counter   = 1
+    while os.path.exists(dest):
+        dest = os.path.join(dest_folder, f"{name}_{counter}{ext}")
+        counter += 1
+    return dest
+
+
+def move_to_output(src: str, output_folder: str) -> bool:
+    """Move a successfully printed file to the output folder."""
+    try:
+        dest = _unique_dest(output_folder, os.path.basename(src))
+        shutil.move(src, dest)
+        logger.info(f"Moved to output: {dest}")
+        return True
+    except Exception as exc:
+        logger.error(f"Move-to-output failed for '{os.path.basename(src)}': {exc}")
+        return False
+
+
+def move_to_error(src: str, output_folder: str) -> bool:
+    """
+    Move a file that failed to print into an 'print_errors' subfolder
+    inside the output folder, prefixed with a timestamp for easy identification.
+    """
+    try:
+        error_folder = os.path.join(output_folder, ERROR_FOLDER_NAME)
+        os.makedirs(error_folder, exist_ok=True)
+
+        ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+        basename = os.path.basename(src)
+        dest     = _unique_dest(error_folder, f"{ts}_{basename}")
+
+        shutil.move(src, dest)
+        logger.warning(f"Moved to error folder: {dest}")
+        return True
+    except Exception as exc:
+        logger.error(f"Move-to-error failed for '{os.path.basename(src)}': {exc}")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Watchdog handler
 # ---------------------------------------------------------------------------
 
 class PrintHandler(FileSystemEventHandler):
     """
-    Handles filesystem events from watchdog.
-    get_state_fn: callable → dict with keys: extensions, printer, output_folder
+    Handles filesystem events.
+    get_state_fn: callable → dict(extensions, printer, output_folder, post_print_wait)
     """
 
     def __init__(self, get_state_fn):
         super().__init__()
-        self.get_state   = get_state_fn
-        self._processing = set()      # paths currently being processed
-        self._lock       = threading.Lock()
+        self.get_state    = get_state_fn
+        self._processing  = set()   # paths currently in-flight
+        self._failed      = set()   # paths moved to error folder (never retry)
+        self._lock        = threading.Lock()
 
-    # ---- Public API: process a path directly (for pre-existing file scan) ----
     def process_path(self, path: str):
+        """Public entry point — queues a path for processing in a background thread."""
+        # Normalise to avoid slash-style mismatches
+        path = os.path.normpath(path)
         with self._lock:
-            if path in self._processing:
+            if path in self._processing or path in self._failed:
                 return
             self._processing.add(path)
-        thread = threading.Thread(target=self._handle, args=(path,), daemon=True)
-        thread.start()
+        threading.Thread(target=self._handle, args=(path,), daemon=True).start()
 
-    # ---- Watchdog callbacks ----
+    # watchdog callbacks — NOTE: on_modified intentionally omitted to prevent
+    # infinite retry loop when a file remains in the folder after failed print
     def on_created(self, event):
         if not event.is_directory:
             self.process_path(event.src_path)
@@ -312,27 +361,19 @@ class PrintHandler(FileSystemEventHandler):
         if not event.is_directory:
             self.process_path(event.dest_path)
 
-    def on_modified(self, event):
-        # Some copy tools trigger modified instead of created
-        if not event.is_directory:
-            self.process_path(event.src_path)
-
-    # ---- Core processing ----
     def _handle(self, path: str):
         try:
             state = self.get_state()
             ext   = os.path.splitext(path)[1].lstrip(".").lower()
 
             if ext not in state["extensions"]:
-                logger.debug(f"Skipping (extension .{ext} not selected): {os.path.basename(path)}")
+                logger.debug(f"Skipping (.{ext} not selected): {os.path.basename(path)}")
                 return
 
             logger.info(f"Detected: {os.path.basename(path)}")
 
             if not wait_for_file_stable(path):
-                logger.warning(
-                    f"File did not become stable — skipping: {os.path.basename(path)}"
-                )
+                logger.warning(f"File never became stable — skipping: {os.path.basename(path)}")
                 return
 
             if not os.path.exists(path):
@@ -342,14 +383,18 @@ class PrintHandler(FileSystemEventHandler):
             success = print_file(path, state["printer"])
 
             if success:
-                # Allow extra time for the print spooler to receive the job
-                # before we move the file away from under it
-                time.sleep(5)
-                move_file(path, state["output_folder"])
+                wait_secs = state["post_print_wait"]
+                logger.info(f"Waiting {wait_secs}s for spooler before moving…")
+                time.sleep(wait_secs)
+                move_to_output(path, state["output_folder"])
             else:
-                logger.warning(
-                    f"Print failed — file left in watch folder: {os.path.basename(path)}"
-                )
+                # Move to error folder and record so we never re-process this path
+                moved = move_to_error(path, state["output_folder"])
+                if moved:
+                    with self._lock:
+                        # The original path is now gone; nothing to block — but
+                        # store normalised path anyway to guard against edge cases
+                        self._failed.add(path)
 
         except Exception as exc:
             logger.error(f"Unexpected error processing '{os.path.basename(path)}': {exc}")
@@ -359,7 +404,7 @@ class PrintHandler(FileSystemEventHandler):
 
 
 # ---------------------------------------------------------------------------
-# Settings persistence  (UTF-8 throughout for Chinese path support)
+# Config persistence  (UTF-8 for full Unicode / Chinese path support)
 # ---------------------------------------------------------------------------
 
 def load_config() -> dict:
@@ -387,20 +432,22 @@ def save_config(data: dict):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP_NAME)
+        self.title(f"{APP_NAME} {APP_VERSION}")
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        self._observer: Optional[Observer] = None
+        self._observer: Optional[Observer]     = None
         self._handler:  Optional[PrintHandler] = None
         self._monitoring = False
 
         cfg = load_config()
 
         # ---- tkinter variables ----
-        self.watch_folder     = tk.StringVar(value=cfg.get("watch_folder", ""))
-        self.output_folder    = tk.StringVar(value=cfg.get("output_folder", ""))
-        self.selected_printer = tk.StringVar(value=cfg.get("printer", ""))
+        self.watch_folder      = tk.StringVar(value=cfg.get("watch_folder", ""))
+        self.output_folder     = tk.StringVar(value=cfg.get("output_folder", ""))
+        self.selected_printer  = tk.StringVar(value=cfg.get("printer", ""))
+        self.post_print_wait   = tk.IntVar(
+            value=cfg.get("post_print_wait", DEFAULT_POST_PRINT_WAIT))
 
         self.ext_vars: dict[str, tk.BooleanVar] = {}
         saved_exts = cfg.get("extensions", DEFAULT_EXTENSIONS)
@@ -410,7 +457,6 @@ class App(tk.Tk):
         self._build_ui()
         self._populate_printers()
 
-        # Attach GUI log handler after log widget is built
         gui_handler = GuiLogHandler(self.log_widget)
         gui_handler.setLevel(logging.DEBUG)
         logger.addHandler(gui_handler)
@@ -420,12 +466,12 @@ class App(tk.Tk):
         if not WIN32_OK:
             logger.warning("pywin32 not installed — printing unavailable.")
 
-        logger.info(f"PrintWatcher ready.  Log file: {LOG_FILE}")
+        logger.info(f"{APP_NAME} {APP_VERSION} ready.  Log: {LOG_FILE}")
 
     # ------------------------------------------------------------------ UI --
 
     def _build_ui(self):
-        PAD    = 10
+        PAD     = 10
         ENTRY_W = 46
 
         main = ttk.Frame(self, padding=PAD)
@@ -435,8 +481,7 @@ class App(tk.Tk):
         folder_frame = ttk.LabelFrame(main, text="Folders", padding=PAD)
         folder_frame.grid(row=0, column=0, sticky="ew", pady=(0, PAD))
 
-        ttk.Label(folder_frame, text="Watch folder:").grid(
-            row=0, column=0, sticky="w")
+        ttk.Label(folder_frame, text="Watch folder:").grid(row=0, column=0, sticky="w")
         ttk.Entry(folder_frame, textvariable=self.watch_folder, width=ENTRY_W).grid(
             row=0, column=1, padx=(PAD // 2, PAD // 2))
         ttk.Button(folder_frame, text="Browse…",
@@ -453,8 +498,7 @@ class App(tk.Tk):
         printer_frame = ttk.LabelFrame(main, text="Printer", padding=PAD)
         printer_frame.grid(row=1, column=0, sticky="ew", pady=(0, PAD))
 
-        ttk.Label(printer_frame, text="Default printer:").grid(
-            row=0, column=0, sticky="w")
+        ttk.Label(printer_frame, text="Printer:").grid(row=0, column=0, sticky="w")
         self.printer_combo = ttk.Combobox(
             printer_frame, textvariable=self.selected_printer,
             width=ENTRY_W - 2, state="readonly")
@@ -485,19 +529,27 @@ class App(tk.Tk):
         self.scan_btn.pack(side="left", padx=(0, PAD))
 
         self.status_label = ttk.Label(ctrl_frame, text="● Stopped", foreground="gray")
-        self.status_label.pack(side="left")
+        self.status_label.pack(side="left", padx=(0, PAD * 2))
+
+        # Post-print wait spinbox
+        ttk.Label(ctrl_frame, text="Wait before move (s):").pack(side="left")
+        ttk.Spinbox(
+            ctrl_frame,
+            from_=MIN_POST_PRINT_WAIT,
+            to=MAX_POST_PRINT_WAIT,
+            textvariable=self.post_print_wait,
+            width=5,
+            increment=5,
+        ).pack(side="left", padx=(PAD // 2, 0))
 
         # ---- Log ----
         log_frame = ttk.LabelFrame(main, text="Activity Log", padding=PAD)
         log_frame.grid(row=4, column=0, sticky="nsew")
 
-        # Use a CJK-capable font so Chinese filenames render correctly.
-        # Microsoft YaHei is present on all modern Windows systems.
-        # Fall back gracefully if somehow unavailable.
-        cjk_font = ("Microsoft YaHei", 9)
+        # Microsoft YaHei supports full CJK character set; present on all modern Windows
         self.log_widget = scrolledtext.ScrolledText(
-            log_frame, height=16, width=72,
-            state="disabled", font=cjk_font, wrap="none")
+            log_frame, height=16, width=74,
+            state="disabled", font=("Microsoft YaHei", 9), wrap="none")
         self.log_widget.pack(fill="both", expand=True)
 
         btn_row = ttk.Frame(log_frame)
@@ -512,7 +564,6 @@ class App(tk.Tk):
     def _browse_watch(self):
         folder = filedialog.askdirectory(title="Select Watch Folder")
         if folder:
-            # tkinter returns forward-slash paths; convert to Windows native
             self.watch_folder.set(os.path.normpath(folder))
 
     def _browse_output(self):
@@ -544,13 +595,15 @@ class App(tk.Tk):
         elif not current and printers:
             self.selected_printer.set(printers[0])
 
-        logger.info(f"Found {len(printers)} printer(s). Selected: {self.selected_printer.get()}")
+        logger.info(
+            f"Found {len(printers)} printer(s). Selected: {self.selected_printer.get()}")
 
     def _get_state(self) -> dict:
         return {
-            "extensions":    {ext for ext, var in self.ext_vars.items() if var.get()},
-            "printer":       self.selected_printer.get(),
-            "output_folder": self.output_folder.get(),
+            "extensions":      {ext for ext, var in self.ext_vars.items() if var.get()},
+            "printer":         self.selected_printer.get(),
+            "output_folder":   self.output_folder.get(),
+            "post_print_wait": self.post_print_wait.get(),
         }
 
     def _validate(self) -> bool:
@@ -579,7 +632,7 @@ class App(tk.Tk):
 
         return True
 
-    # ---- Monitoring ----
+    # ---- Monitoring lifecycle ----
 
     def _toggle_monitoring(self):
         if self._monitoring:
@@ -606,8 +659,6 @@ class App(tk.Tk):
 
         logger.info(f"Monitoring started → {self.watch_folder.get()}")
         self._save_settings()
-
-        # Immediately scan for files already present in the watch folder
         self._scan_existing()
 
     def _stop_monitoring(self):
@@ -625,15 +676,14 @@ class App(tk.Tk):
         self._save_settings()
 
     def _scan_existing(self):
-        """Scan watch folder for already-present matching files and queue them."""
+        """Scan the watch folder for already-present matching files and queue them."""
         if not self._handler:
             return
         watch = self.watch_folder.get()
         if not watch or not os.path.isdir(watch):
             return
 
-        state      = self._get_state()
-        extensions = state["extensions"]
+        extensions = self._get_state()["extensions"]
         found      = 0
 
         try:
@@ -650,9 +700,9 @@ class App(tk.Tk):
             logger.error(f"Scan error: {exc}")
 
         if found == 0:
-            logger.info("Scan complete — no matching files found in watch folder.")
+            logger.info("Scan complete — no matching files found.")
         else:
-            logger.info(f"Scan complete — {found} file(s) queued for printing.")
+            logger.info(f"Scan complete — {found} file(s) queued.")
 
     # ---- Log helpers ----
 
@@ -662,7 +712,6 @@ class App(tk.Tk):
         self.log_widget.configure(state="disabled")
 
     def _open_log_file(self):
-        """Open the on-disk log file in the default text editor."""
         if os.path.exists(LOG_FILE):
             try:
                 if WIN32_OK:
@@ -676,10 +725,11 @@ class App(tk.Tk):
 
     def _save_settings(self):
         save_config({
-            "watch_folder":  self.watch_folder.get(),
-            "output_folder": self.output_folder.get(),
-            "printer":       self.selected_printer.get(),
-            "extensions":    {ext: var.get() for ext, var in self.ext_vars.items()},
+            "watch_folder":    self.watch_folder.get(),
+            "output_folder":   self.output_folder.get(),
+            "printer":         self.selected_printer.get(),
+            "extensions":      {ext: var.get() for ext, var in self.ext_vars.items()},
+            "post_print_wait": self.post_print_wait.get(),
         })
 
     def _on_close(self):
