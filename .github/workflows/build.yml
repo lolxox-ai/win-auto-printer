@@ -1,0 +1,47 @@
+name: Build PrintWatcher.exe
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run PyInstaller
+        run: |
+          pyinstaller `
+            --onefile `
+            --noconsole `
+            --windowed `
+            --name PrintWatcher `
+            --hidden-import win32timezone `
+            win_print_watch.py
+
+      - name: Verify output
+        run: |
+          dir dist
+          echo "Build complete."
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrintWatcher-exe
+          path: dist/PrintWatcher.exe
+          retention-days: 30
