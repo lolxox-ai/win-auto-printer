@@ -12,6 +12,9 @@ Changelog:
        race condition); failed files moved to error subfolder with timestamp prefix;
        _failed_paths set prevents infinite re-detection loop; post-print wait spinbox
        (5-60 s, default 15 s); removed on_modified (caused retry loop)
+  v4 - Fix: replace generic shell printing for PDF/Office files with dedicated backends:
+       Adobe Reader command printing for PDF, COM automation for Word/PowerPoint/Excel,
+       shell fallback reserved for remaining file types
 """
 
 import os
@@ -21,7 +24,8 @@ import time
 import shutil
 import logging
 import threading
-from typing import Optional
+import subprocess
+from typing import Optional, Tuple
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext
@@ -37,6 +41,8 @@ except ImportError:
 try:
     import win32print
     import win32api
+    import pythoncom
+    import win32com.client
     WIN32_OK = True
 except ImportError:
     WIN32_OK = False
@@ -45,7 +51,7 @@ except ImportError:
 # Constants
 # ---------------------------------------------------------------------------
 APP_NAME    = "PrintWatcher"
-APP_VERSION = "v3"
+APP_VERSION = "v4"
 
 # Resolve base dir: works for both .py and PyInstaller --onefile .exe
 if getattr(sys, "frozen", False):
@@ -81,6 +87,18 @@ SW_SHOWMINIMIZED = 2              # Windows ShowCmd constant
 DEFAULT_POST_PRINT_WAIT   = 15    # seconds to wait after print before moving
 MIN_POST_PRINT_WAIT       = 5
 MAX_POST_PRINT_WAIT       = 60
+PRINT_LAUNCH_WAIT         = 3
+
+COMMON_ACROBAT_PATHS = [
+    r"{ProgramFiles(x86)}\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+    r"{ProgramFiles}\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+    r"{ProgramFiles(x86)}\Adobe\Acrobat 2020\Acrobat\Acrobat.exe",
+    r"{ProgramFiles}\Adobe\Acrobat 2020\Acrobat\Acrobat.exe",
+    r"{ProgramFiles(x86)}\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+    r"{ProgramFiles}\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+]
+
+PRINT_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -198,45 +216,212 @@ def wait_for_file_stable(path: str) -> bool:
 # Printing
 # ---------------------------------------------------------------------------
 
-def print_file(path: str, printer_name: str) -> bool:
-    """
-    Print a file to the specified printer.
+def get_printer_details(printer_name: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (driver_name, port_name) for the selected printer."""
+    try:
+        handle = win32print.OpenPrinter(printer_name)
+        try:
+            info = win32print.GetPrinter(handle, 2)
+            driver_name = info.get("pDriverName")
+            port_name = info.get("pPortName")
+            logger.debug(
+                f"Printer details for [{printer_name}]: driver={driver_name!r}, port={port_name!r}"
+            )
+            return driver_name, port_name
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception as exc:
+        logger.warning(f"Could not read printer details for [{printer_name}]: {exc}")
+        return None, None
 
-    Strategy (in order):
-      1. 'printto' verb — passes printer name directly as ShellExecute parameter.
-         This avoids the SetDefaultPrinter race condition and works reliably with
-         network UNC printers.
-      2. Fallback: 'print' verb + SetDefaultPrinter — kept as last resort for
-         applications that don't support 'printto'.
 
-    Returns True if a strategy succeeds (ShellExecute return > 32).
-    """
-    if not WIN32_OK:
-        logger.error("pywin32 not available — cannot print.")
+def find_acrobat_exe() -> Optional[str]:
+    """Try common install paths for Adobe Reader/Acrobat."""
+    env = {
+        "ProgramFiles": os.environ.get("ProgramFiles", r"C:\Program Files"),
+        "ProgramFiles(x86)": os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    }
+    for candidate in COMMON_ACROBAT_PATHS:
+        resolved = candidate.format(**env)
+        if os.path.exists(resolved):
+            logger.debug(f"Found Acrobat executable: {resolved}")
+            return resolved
+    logger.warning("Adobe Reader/Acrobat executable not found in common install paths.")
+    return None
+
+
+def print_pdf_with_acrobat(path: str, printer_name: str) -> bool:
+    """Use Adobe Reader/Acrobat command-line printing for PDF files."""
+    acrobat = find_acrobat_exe()
+    if not acrobat:
         return False
 
-    workdir = os.path.dirname(path)
-    name    = os.path.basename(path)
+    driver_name, port_name = get_printer_details(printer_name)
+    if not driver_name or not port_name:
+        logger.warning("PDF printing requires printer driver and port details.")
+        return False
 
-    # ---- Strategy 1: 'printto' verb ----
+    command = [acrobat, "/N", "/T", path, printer_name, driver_name, port_name]
+    logger.info(f"PDF backend: Adobe Reader command print → [{printer_name}]: {os.path.basename(path)}")
+    logger.debug(f"Acrobat command: {command}")
+
     try:
-        logger.info(f"Trying 'printto' → [{printer_name}]: {name}")
+        with PRINT_LOCK:
+            process = subprocess.Popen(command)
+            logger.debug(f"Acrobat process started with pid={process.pid}")
+            time.sleep(PRINT_LAUNCH_WAIT)
+        return True
+    except Exception as exc:
+        logger.error(f"Adobe Reader PDF print failed for '{os.path.basename(path)}': {exc}")
+        return False
+
+
+def print_with_word(path: str, printer_name: str) -> bool:
+    """Use Word COM automation for .docx files."""
+    logger.info(f"Word backend: printing → [{printer_name}]: {os.path.basename(path)}")
+    app = None
+    document = None
+    initialized = False
+    try:
+        with PRINT_LOCK:
+            pythoncom.CoInitialize()
+            initialized = True
+            app = win32com.client.DispatchEx("Word.Application")
+            app.Visible = False
+            app.DisplayAlerts = 0
+            app.ActivePrinter = printer_name
+            document = app.Documents.Open(path, ReadOnly=True)
+            document.PrintOut(Background=False)
+            document.Close(False)
+            document = None
+            app.Quit()
+            app = None
+        return True
+    except Exception as exc:
+        logger.error(f"Word COM print failed for '{os.path.basename(path)}': {exc}")
+        return False
+    finally:
+        try:
+            if document is not None:
+                document.Close(False)
+        except Exception:
+            pass
+        try:
+            if app is not None:
+                app.Quit()
+        except Exception:
+            pass
+        if initialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def print_with_powerpoint(path: str, printer_name: str) -> bool:
+    """Use PowerPoint COM automation for .pptx files."""
+    logger.info(f"PowerPoint backend: printing → [{printer_name}]: {os.path.basename(path)}")
+    app = None
+    presentation = None
+    initialized = False
+    try:
+        with PRINT_LOCK:
+            pythoncom.CoInitialize()
+            initialized = True
+            app = win32com.client.DispatchEx("PowerPoint.Application")
+            presentation = app.Presentations.Open(path, WithWindow=False)
+            presentation.PrintOptions.ActivePrinter = printer_name
+            presentation.PrintOut()
+            presentation.Close()
+            presentation = None
+            app.Quit()
+            app = None
+        return True
+    except Exception as exc:
+        logger.error(f"PowerPoint COM print failed for '{os.path.basename(path)}': {exc}")
+        return False
+    finally:
+        try:
+            if presentation is not None:
+                presentation.Close()
+        except Exception:
+            pass
+        try:
+            if app is not None:
+                app.Quit()
+        except Exception:
+            pass
+        if initialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def print_with_excel(path: str, printer_name: str) -> bool:
+    """Use Excel COM automation for .xlsx files."""
+    logger.info(f"Excel backend: printing → [{printer_name}]: {os.path.basename(path)}")
+    app = None
+    workbook = None
+    initialized = False
+    try:
+        with PRINT_LOCK:
+            pythoncom.CoInitialize()
+            initialized = True
+            app = win32com.client.DispatchEx("Excel.Application")
+            app.Visible = False
+            app.DisplayAlerts = False
+            app.ActivePrinter = printer_name
+            workbook = app.Workbooks.Open(path, ReadOnly=True)
+            workbook.PrintOut()
+            workbook.Close(False)
+            workbook = None
+            app.Quit()
+            app = None
+        return True
+    except Exception as exc:
+        logger.error(f"Excel COM print failed for '{os.path.basename(path)}': {exc}")
+        return False
+    finally:
+        try:
+            if workbook is not None:
+                workbook.Close(False)
+        except Exception:
+            pass
+        try:
+            if app is not None:
+                app.Quit()
+        except Exception:
+            pass
+        if initialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def print_with_shell(path: str, printer_name: str) -> bool:
+    """Fallback shell printing for non-Office/non-PDF file types."""
+    workdir = os.path.dirname(path)
+    name = os.path.basename(path)
+
+    try:
+        logger.info(f"Fallback backend: 'printto' → [{printer_name}]: {name}")
         ret = win32api.ShellExecute(
             0,
             "printto",
             path,
-            f'"{printer_name}"',   # printer name as parameter
+            f'"{printer_name}"',
             workdir,
             SW_SHOWMINIMIZED,
         )
         if ret > 32:
-            logger.info(f"'printto' succeeded (ret={ret}): {name}")
+            logger.info(f"Fallback 'printto' succeeded (ret={ret}): {name}")
             return True
-        logger.warning(f"'printto' returned {ret} for {name} — trying fallback.")
+        logger.warning(f"Fallback 'printto' returned {ret} for {name} — trying 'print'.")
     except Exception as exc:
-        logger.warning(f"'printto' raised exception for {name}: {exc} — trying fallback.")
+        logger.warning(f"Fallback 'printto' exception for {name}: {exc} — trying 'print'.")
 
-    # ---- Strategy 2: 'print' verb + SetDefaultPrinter fallback ----
     try:
         original = win32print.GetDefaultPrinter()
         switched = False
@@ -245,7 +430,6 @@ def print_file(path: str, printer_name: str) -> bool:
             win32print.SetDefaultPrinter(printer_name)
             switched = True
 
-        logger.info(f"Trying 'print' verb fallback → [{printer_name}]: {name}")
         ret = win32api.ShellExecute(
             0,
             "print",
@@ -260,19 +444,39 @@ def print_file(path: str, printer_name: str) -> bool:
             logger.debug(f"Restored default printer: {original}")
 
         if ret > 32:
-            logger.info(f"'print' fallback succeeded (ret={ret}): {name}")
+            logger.info(f"Fallback 'print' succeeded (ret={ret}): {name}")
             return True
-        else:
-            logger.error(
-                f"'print' fallback returned {ret} for {name}.\n"
-                f"  Common codes: 2=file not found, 3=path not found, "
-                f"5=access denied, 31=no association/device error"
-            )
-            return False
-
-    except Exception as exc:
-        logger.error(f"'print' fallback exception for '{name}': {exc}")
+        logger.error(
+            f"Fallback 'print' returned {ret} for {name}.\n"
+            f"  Common codes: 2=file not found, 3=path not found, 5=access denied, 31=device error"
+        )
         return False
+    except Exception as exc:
+        logger.error(f"Fallback 'print' exception for '{name}': {exc}")
+        return False
+
+
+def print_file(path: str, printer_name: str) -> bool:
+    """
+    Print a file to the specified printer using a backend chosen by extension.
+    """
+    if not WIN32_OK:
+        logger.error("pywin32 not available — cannot print.")
+        return False
+
+    ext = os.path.splitext(path)[1].lower()
+
+    if ext == ".pdf":
+        return print_pdf_with_acrobat(path, printer_name)
+    if ext == ".docx":
+        return print_with_word(path, printer_name)
+    if ext == ".pptx":
+        return print_with_powerpoint(path, printer_name)
+    if ext == ".xlsx":
+        return print_with_excel(path, printer_name)
+
+    logger.info(f"No dedicated backend for {ext}; using shell fallback.")
+    return print_with_shell(path, printer_name)
 
 
 # ---------------------------------------------------------------------------
