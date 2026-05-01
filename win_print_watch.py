@@ -90,6 +90,8 @@ MAX_POST_PRINT_WAIT       = 60
 PRINT_LAUNCH_WAIT         = 3
 
 COMMON_ACROBAT_PATHS = [
+    r"{ProgramFiles(x86)}\Adobe\Reader 9.0\Reader\AcroRd32.exe",
+    r"{ProgramFiles}\Adobe\Reader 9.0\Reader\AcroRd32.exe",
     r"{ProgramFiles(x86)}\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
     r"{ProgramFiles}\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
     r"{ProgramFiles(x86)}\Adobe\Acrobat 2020\Acrobat\Acrobat.exe",
@@ -210,6 +212,21 @@ def wait_for_file_stable(path: str) -> bool:
 
     logger.warning(f"Stability timeout ({FILE_STABLE_TIMEOUT}s): {os.path.basename(path)}")
     return False
+
+
+# ---------------------------------------------------------------------------
+# File filters
+# ---------------------------------------------------------------------------
+
+def is_temporary_file(path: str) -> bool:
+    """Return True for Office lock files and other temp artifacts we should ignore."""
+    name = os.path.basename(path)
+    lower_name = name.lower()
+    return (
+        name.startswith("~$")
+        or name.startswith(".~")
+        or lower_name.endswith(".tmp")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +565,9 @@ class PrintHandler(FileSystemEventHandler):
         """Public entry point — queues a path for processing in a background thread."""
         # Normalise to avoid slash-style mismatches
         path = os.path.normpath(path)
+        if is_temporary_file(path):
+            logger.debug(f"Skipping temporary file: {os.path.basename(path)}")
+            return
         with self._lock:
             if path in self._processing or path in self._failed:
                 return
@@ -567,6 +587,10 @@ class PrintHandler(FileSystemEventHandler):
 
     def _handle(self, path: str):
         try:
+            if is_temporary_file(path):
+                logger.debug(f"Skipping temporary file during processing: {os.path.basename(path)}")
+                return
+
             state = self.get_state()
             ext   = os.path.splitext(path)[1].lstrip(".").lower()
 
@@ -894,6 +918,9 @@ class App(tk.Tk):
             for fname in os.listdir(watch):
                 fpath = os.path.join(watch, fname)
                 if not os.path.isfile(fpath):
+                    continue
+                if is_temporary_file(fpath):
+                    logger.debug(f"Skipping temporary file during scan: {fname}")
                     continue
                 ext = os.path.splitext(fname)[1].lstrip(".").lower()
                 if ext in extensions:
