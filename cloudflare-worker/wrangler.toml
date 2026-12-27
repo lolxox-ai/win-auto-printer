@@ -1,0 +1,23 @@
+name = "win-auto-printer-sync"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Cloudflare R2 Free Tier bucket (10 GB/month free, $0 egress)
+# Create before first deploy:
+#   npx wrangler r2 bucket create win-auto-printer
+[[r2_buckets]]
+binding = "PRINT_BUCKET"
+bucket_name = "win-auto-printer"
+
+# Cloudflare Durable Object (SQLite backend = included in Workers Free Tier)
+[durable_objects]
+bindings = [
+  { name = "PRINT_QUEUE", class_name = "PrintQueueDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PrintQueueDO"]
+
+# Set your shared secret token (never commit secrets in wrangler.toml):
+#   npx wrangler secret put API_TOKEN

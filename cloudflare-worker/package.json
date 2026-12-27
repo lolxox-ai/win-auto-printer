@@ -1,0 +1,14 @@
+{
+  "name": "win-auto-printer-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker + R2 + Durable Object print relay for win-auto-printer",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^3.109.0"
+  }
+}

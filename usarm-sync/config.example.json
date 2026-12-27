@@ -1,0 +1,11 @@
+{
+  "watch_dir": "/home/ubuntu/syncthing/to-print",
+  "worker_url": "https://win-auto-printer-sync.<your-subdomain>.workers.dev",
+  "api_token": "CHANGE_ME_TO_YOUR_LONG_RANDOM_SECRET_TOKEN",
+  "state_file": "~/.local/share/usarm-print-sync/state.json",
+  "extensions": ["pdf", "docx", "pptx", "xlsx", "png", "jpg", "jpeg", "txt"],
+  "scan_interval": 2.0,
+  "stable_seconds": 1.5,
+  "recursive": false,
+  "on_print_failed": "move"
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=USARM Syncthing to Cloudflare R2 Auto-Print Sync
+After=network-online.target syncthing.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+ExecStart=/usr/bin/python3 /opt/win-auto-printer/usarm-sync/usarm_print_sync.py --config /etc/usarm-print-sync/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

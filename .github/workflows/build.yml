@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -14,32 +15,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python (for protocol & USARM daemon tests)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+      - name: Run automated test suite
+        run: python -m unittest discover -s tests -v
 
-      - name: Run PyInstaller
+      - name: Build ultra-small PrintWatcher.exe (.NET Framework 4.8)
+        shell: pwsh
         run: |
-          pyinstaller `
-            --onefile `
-            --noconsole `
-            --windowed `
-            --name PrintWatcher `
-            --hidden-import win32timezone `
-            win_print_watch.py
+          dotnet build PrintWatcher/PrintWatcher.csproj -c Release -o dist
+          if (-not (Test-Path "dist/PrintWatcher.exe")) {
+            throw "PrintWatcher.exe was not produced!"
+          }
+          $file = Get-Item "dist/PrintWatcher.exe"
+          $sizeKb = [math]::Round($file.Length / 1KB, 1)
+          Write-Host "Built dist/PrintWatcher.exe ($sizeKb KB)"
+          "### PrintWatcher Build Summary`n- **Binary**: ``PrintWatcher.exe```n- **Size**: **$sizeKb KB** (standalone ``.NET Framework 4.8``, zero external DLLs)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-      - name: Verify output
-        run: |
-          dir dist
-          echo "Build complete."
-
-      - name: Upload artifact
+      - name: Upload PrintWatcher.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: PrintWatcher-exe

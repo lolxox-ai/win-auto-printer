@@ -1,0 +1,22 @@
+# C# / .NET build outputs
+PrintWatcher/bin/
+PrintWatcher/obj/
+dist/
+
+# Runtime local files & secrets
+config.json
+cloudflare_jobs.json
+*.log
+*.tmp
+*.cfpart
+
+# Cloudflare Wrangler
+cloudflare-worker/node_modules/
+cloudflare-worker/.wrangler/
+cloudflare-worker/.dev.vars
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+usarm-sync/config.json
