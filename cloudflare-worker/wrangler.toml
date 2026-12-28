@@ -2,6 +2,10 @@ name = "win-auto-printer-sync"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+routes = [
+  { pattern = "print.ilolyy.com", custom_domain = true }
+]
+
 # Cloudflare R2 Free Tier bucket (10 GB/month free, $0 egress)
 # Create before first deploy:
 #   npx wrangler r2 bucket create win-auto-printer
