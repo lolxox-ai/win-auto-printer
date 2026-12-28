@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const STALE_FINISHED_TTL_MS = 7 * 24 * 60 * 60 * 1000; // Clean unpurged printed/failed metadata after 7 days
 const MAX_LONG_POLL_MS = 25000;
+const SQLITE_CHUNK_SIZE = 1024 * 1024; // 1 MiB per SQLite BLOB row (well below 2 MiB DO SQLite value limit)
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -16,7 +17,6 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
 
 function sanitizeFilename(raw) {
   if (!raw) return "unnamed";
-  // Strip any directory components and Windows-forbidden filename characters
   const base = raw.replace(/\\/g, "/").split("/").pop() || "unnamed";
   const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").trim();
   return cleaned || "unnamed";
@@ -61,17 +61,69 @@ function getQueueStub(env) {
   return env.PRINT_QUEUE.get(id);
 }
 
+async function streamBodyIntoDoSqlite(stub, jobId, readableStream) {
+  const reader = readableStream.getReader();
+  let chunkIndex = 0;
+  let totalBytes = 0;
+  let pending = new Uint8Array(SQLITE_CHUNK_SIZE);
+  let offset = 0;
+
+  // Clear any prior chunks for idempotent re-upload of same jobId
+  await stub.fetch(`https://do/jobs/${encodeURIComponent(jobId)}/chunks`, { method: "DELETE" });
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (value && value.byteLength > 0) {
+      let srcOffset = 0;
+      while (srcOffset < value.byteLength) {
+        const space = SQLITE_CHUNK_SIZE - offset;
+        const toCopy = Math.min(space, value.byteLength - srcOffset);
+        pending.set(value.subarray(srcOffset, srcOffset + toCopy), offset);
+        offset += toCopy;
+        srcOffset += toCopy;
+        totalBytes += toCopy;
+
+        if (offset === SQLITE_CHUNK_SIZE) {
+          const putRes = await stub.fetch(
+            `https://do/jobs/${encodeURIComponent(jobId)}/chunks/${chunkIndex}`,
+            { method: "PUT", body: pending }
+          );
+          if (!putRes.ok) {
+            throw new Error(`Failed storing chunk ${chunkIndex}: HTTP ${putRes.status}`);
+          }
+          chunkIndex++;
+          offset = 0;
+        }
+      }
+    }
+
+    if (done) {
+      if (offset > 0) {
+        const finalSlice = pending.subarray(0, offset);
+        const putRes = await stub.fetch(
+          `https://do/jobs/${encodeURIComponent(jobId)}/chunks/${chunkIndex}`,
+          { method: "PUT", body: finalSlice }
+        );
+        if (!putRes.ok) {
+          throw new Error(`Failed storing final chunk ${chunkIndex}: HTTP ${putRes.status}`);
+        }
+      }
+      break;
+    }
+  }
+
+  return totalBytes;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // Neutral root endpoint (no sensitive info exposed)
     if (path === "/" && request.method === "GET") {
       return jsonResponse({ ok: true, service: "print-sync-relay" });
     }
 
-    // All /api/* routes require valid Bearer token
     if (!path.startsWith("/api/")) {
       return jsonResponse({ ok: false, error: "Not found" }, 404);
     }
@@ -82,10 +134,11 @@ export default {
     }
 
     const stub = getQueueStub(env);
+    const hasR2 = Boolean(env.PRINT_BUCKET);
 
     // 1. Health / Connection Check
     if (path === "/api/health" && request.method === "GET") {
-      return stub.fetch("https://do/health");
+      return stub.fetch(`https://do/health?storage=${hasR2 ? "r2" : "do-sqlite"}`);
     }
 
     // 2. Real-time Outbound WebSocket: GET /api/ws?role=pc|usarm
@@ -106,7 +159,7 @@ export default {
       return stub.fetch(request);
     }
 
-    // 5. Upload New File from USARM -> R2 + Notify Windows PC: POST /api/jobs
+    // 5. Upload New File from USARM -> R2 (or DO SQLite fallback) + Notify Windows PC: POST /api/jobs
     if (path === "/api/jobs" && request.method === "POST") {
       const rawName = decodeHeaderValue(request.headers.get("X-File-Name"), "document.pdf");
       const filename = sanitizeFilename(rawName);
@@ -124,16 +177,28 @@ export default {
       const jobId = clientJobId && /^[a-zA-Z0-9_-]{8,80}$/.test(clientJobId)
         ? clientJobId
         : crypto.randomUUID();
-      const r2Key = `jobs/${jobId}/${filename}`;
 
-      const r2Obj = await env.PRINT_BUCKET.put(r2Key, request.body, {
-        httpMetadata: { contentType: "application/octet-stream" },
-        customMetadata: { filename, relPath, sha256, jobId },
-      });
+      let storedSize = 0;
+      let r2Key = "";
 
-      if (!r2Obj || r2Obj.size === 0) {
-        await env.PRINT_BUCKET.delete(r2Key);
-        return jsonResponse({ ok: false, error: "Uploaded file is empty (0 bytes)." }, 400);
+      if (hasR2) {
+        r2Key = `jobs/${jobId}/${filename}`;
+        const r2Obj = await env.PRINT_BUCKET.put(r2Key, request.body, {
+          httpMetadata: { contentType: "application/octet-stream" },
+          customMetadata: { filename, relPath, sha256, jobId },
+        });
+        storedSize = r2Obj ? r2Obj.size : 0;
+        if (storedSize === 0) {
+          await env.PRINT_BUCKET.delete(r2Key);
+          return jsonResponse({ ok: false, error: "Uploaded file is empty (0 bytes)." }, 400);
+        }
+      } else {
+        r2Key = `sqlite://${jobId}`;
+        storedSize = await streamBodyIntoDoSqlite(stub, jobId, request.body);
+        if (storedSize === 0) {
+          await stub.fetch(`https://do/jobs/${encodeURIComponent(jobId)}/chunks`, { method: "DELETE" });
+          return jsonResponse({ ok: false, error: "Uploaded file is empty (0 bytes)." }, 400);
+        }
       }
 
       const registerRes = await stub.fetch("https://do/jobs", {
@@ -143,14 +208,14 @@ export default {
           id: jobId,
           filename,
           rel_path: relPath,
-          size: r2Obj.size,
+          size: storedSize,
           sha256,
           r2_key: r2Key,
         }),
       });
 
       const regData = await registerRes.json();
-      if (regData.previous_r2_key && regData.previous_r2_key !== r2Key) {
+      if (hasR2 && regData.previous_r2_key && !regData.previous_r2_key.startsWith("sqlite://") && regData.previous_r2_key !== r2Key) {
         await env.PRINT_BUCKET.delete(regData.previous_r2_key);
       }
       return jsonResponse({ ok: true, job: regData.job }, 201);
@@ -162,29 +227,35 @@ export default {
       const jobId = jobMatch[1];
       const action = jobMatch[2] || "";
 
-      // 6. Download File from R2 to Windows PC: GET /api/jobs/:id/download
+      // 6. Download File to Windows PC: GET /api/jobs/:id/download
       if (action === "download" && request.method === "GET") {
         const metaRes = await stub.fetch(`https://do/jobs/${encodeURIComponent(jobId)}`);
         if (!metaRes.ok) {
           return metaRes;
         }
         const { job } = await metaRes.json();
-        const obj = await env.PRINT_BUCKET.get(job.r2_key);
-        if (!obj) {
-          return jsonResponse({ ok: false, error: "File payload not found in R2." }, 404);
+
+        if (!job.r2_key.startsWith("sqlite://") && hasR2) {
+          const obj = await env.PRINT_BUCKET.get(job.r2_key);
+          if (!obj) {
+            return jsonResponse({ ok: false, error: "File payload not found in R2." }, 404);
+          }
+
+          const headers = new Headers();
+          headers.set("Content-Type", "application/octet-stream");
+          headers.set("Content-Length", String(obj.size));
+          headers.set("X-File-Sha256", job.sha256);
+          headers.set("X-File-Name", encodeURIComponent(job.filename));
+          headers.set("X-Job-Id", job.id);
+          headers.set("Cache-Control", "no-store");
+          return new Response(obj.body, { status: 200, headers });
         }
 
-        const headers = new Headers();
-        headers.set("Content-Type", "application/octet-stream");
-        headers.set("Content-Length", String(obj.size));
-        headers.set("X-File-Sha256", job.sha256);
-        headers.set("X-File-Name", encodeURIComponent(job.filename));
-        headers.set("X-Job-Id", job.id);
-        headers.set("Cache-Control", "no-store");
-        return new Response(obj.body, { status: 200, headers });
+        // Stream directly from Durable Object SQLite BLOB chunks
+        return stub.fetch(`https://do/jobs/${encodeURIComponent(jobId)}/download`);
       }
 
-      // 7. Windows PC Post-Print ACK -> Auto-delete from R2 + Notify USARM: POST /api/jobs/:id/ack
+      // 7. Windows PC Post-Print ACK -> Auto-delete payload + Notify USARM: POST /api/jobs/:id/ack
       if (action === "ack" && request.method === "POST") {
         let payload = {};
         try {
@@ -211,7 +282,7 @@ export default {
         }
 
         const ackData = await ackRes.json();
-        if (ackData.job && ackData.job.r2_key) {
+        if (hasR2 && ackData.job && ackData.job.r2_key && !ackData.job.r2_key.startsWith("sqlite://")) {
           await env.PRINT_BUCKET.delete(ackData.job.r2_key);
         }
         return jsonResponse({ ok: true, r2_deleted: true, job: ackData.job });
@@ -226,7 +297,7 @@ export default {
           return delRes;
         }
         const delData = await delRes.json();
-        if (delData.job && delData.job.r2_key) {
+        if (hasR2 && delData.job && delData.job.r2_key && !delData.job.r2_key.startsWith("sqlite://")) {
           await env.PRINT_BUCKET.delete(delData.job.r2_key);
         }
         return jsonResponse({ ok: true, deleted: true, id: jobId });
@@ -265,12 +336,24 @@ export class PrintQueueDO extends DurableObject {
         );
         CREATE INDEX IF NOT EXISTS idx_jobs_status_created
           ON jobs(status, created_at);
+        CREATE TABLE IF NOT EXISTS job_chunks (
+          job_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          data BLOB NOT NULL,
+          PRIMARY KEY (job_id, chunk_index)
+        );
       `);
     });
   }
 
   _cleanupStaleFinished() {
     const cutoff = Date.now() - STALE_FINISHED_TTL_MS;
+    this.sql.exec(
+      `DELETE FROM job_chunks WHERE job_id IN (
+         SELECT id FROM jobs WHERE status IN ('printed', 'failed') AND updated_at < ?
+       )`,
+      cutoff
+    );
     this.sql.exec(
       `DELETE FROM jobs WHERE status IN ('printed', 'failed') AND updated_at < ?`,
       cutoff
@@ -303,7 +386,7 @@ export class PrintQueueDO extends DurableObject {
     const rows = this.sql
       .exec(`SELECT * FROM jobs WHERE status IN (${placeholders}) ORDER BY created_at ASC`, ...statuses)
       .toArray();
-    return rows.map((r) => this._rowToJob(r));
+      return rows.map((r) => this._rowToJob(r));
   }
 
   _getJob(id) {
@@ -341,7 +424,6 @@ export class PrintQueueDO extends DurableObject {
 
     this._cleanupStaleFinished();
 
-    // WebSocket Upgrade
     if (path === "/api/ws") {
       const role = url.searchParams.get("role") === "usarm" ? "usarm" : "pc";
       const pair = new WebSocketPair();
@@ -351,7 +433,6 @@ export class PrintQueueDO extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // HTTPS Long-Poll Fallback
     if (path === "/api/poll") {
       const role = url.searchParams.get("role") === "usarm" ? "usarm" : "pc";
       const rawTimeout = parseInt(url.searchParams.get("timeout") || "25", 10);
@@ -384,7 +465,6 @@ export class PrintQueueDO extends DurableObject {
       return jsonResponse({ ok: true, jobs });
     }
 
-    // Health summary
     if (path === "/health") {
       const rows = this.sql
         .exec(`SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status`)
@@ -396,13 +476,13 @@ export class PrintQueueDO extends DurableObject {
       return jsonResponse({
         ok: true,
         service: "win-auto-printer-sync",
+        storage_backend: url.searchParams.get("storage") || "r2",
         counts,
         connected_pc_sockets: this.ctx.getWebSockets("pc").length,
         connected_usarm_sockets: this.ctx.getWebSockets("usarm").length,
       });
     }
 
-    // List jobs
     if (path === "/api/jobs" && request.method === "GET") {
       const statusParam = (url.searchParams.get("status") || "pending").trim();
       const statuses = statusParam
@@ -413,7 +493,6 @@ export class PrintQueueDO extends DurableObject {
       return jsonResponse({ ok: true, jobs });
     }
 
-    // Create / upsert job
     if (path === "/jobs" && request.method === "POST") {
       const body = await request.json();
       const existing = this._getJob(body.id);
@@ -451,8 +530,32 @@ export class PrintQueueDO extends DurableObject {
       });
     }
 
-    // Match /jobs/:id and /jobs/:id/ack
-    const match = path.match(/^\/jobs\/([a-zA-Z0-9_-]{8,80})(?:\/(ack))?$/);
+    // Chunk storage routes: PUT /jobs/:id/chunks/:idx and DELETE /jobs/:id/chunks
+    const chunkMatch = path.match(/^\/jobs\/([a-zA-Z0-9_-]{8,80})\/chunks(?:\/(\d+))?$/);
+    if (chunkMatch) {
+      const jobId = chunkMatch[1];
+      const idxStr = chunkMatch[2];
+
+      if (request.method === "DELETE" && idxStr === undefined) {
+        this.sql.exec(`DELETE FROM job_chunks WHERE job_id = ?`, jobId);
+        return jsonResponse({ ok: true });
+      }
+
+      if (request.method === "PUT" && idxStr !== undefined) {
+        const idx = parseInt(idxStr, 10);
+        const buf = await request.arrayBuffer();
+        this.sql.exec(
+          `INSERT OR REPLACE INTO job_chunks (job_id, chunk_index, data) VALUES (?, ?, ?)`,
+          jobId,
+          idx,
+          buf
+        );
+        return jsonResponse({ ok: true, size: buf.byteLength });
+      }
+    }
+
+    // Match /jobs/:id, /jobs/:id/ack, /jobs/:id/download
+    const match = path.match(/^\/jobs\/([a-zA-Z0-9_-]{8,80})(?:\/(ack|download))?$/);
     if (match) {
       const jobId = match[1];
       const sub = match[2] || "";
@@ -466,9 +569,49 @@ export class PrintQueueDO extends DurableObject {
         return jsonResponse({ ok: true, job: existing });
       }
 
+      if (sub === "download" && request.method === "GET") {
+        const countRows = this.sql
+          .exec(`SELECT COUNT(*) AS cnt FROM job_chunks WHERE job_id = ?`, jobId)
+          .toArray();
+        const chunkCount = countRows.length > 0 ? Number(countRows[0].cnt) : 0;
+        if (chunkCount === 0) {
+          return jsonResponse({ ok: false, error: "File payload chunks not found." }, 404);
+        }
+
+        const sqlRef = this.sql;
+        let nextIdx = 0;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (nextIdx >= chunkCount) {
+              controller.close();
+              return;
+            }
+            const rows = sqlRef
+              .exec(`SELECT data FROM job_chunks WHERE job_id = ? AND chunk_index = ? LIMIT 1`, jobId, nextIdx)
+              .toArray();
+            nextIdx++;
+            if (rows.length === 0 || !rows[0].data) {
+              controller.error(new Error(`Missing chunk ${nextIdx - 1}`));
+              return;
+            }
+            controller.enqueue(new Uint8Array(rows[0].data));
+          },
+        });
+
+        const headers = new Headers();
+        headers.set("Content-Type", "application/octet-stream");
+        headers.set("Content-Length", String(existing.size));
+        headers.set("X-File-Sha256", existing.sha256);
+        headers.set("X-File-Name", encodeURIComponent(existing.filename));
+        headers.set("X-Job-Id", existing.id);
+        headers.set("Cache-Control", "no-store");
+        return new Response(stream, { status: 200, headers });
+      }
+
       if (sub === "ack" && request.method === "POST") {
         const body = await request.json();
         const now = Date.now();
+        this.sql.exec(`DELETE FROM job_chunks WHERE job_id = ?`, jobId);
         this.sql.exec(
           `UPDATE jobs
            SET status = ?, error = ?, r2_deleted = 1, updated_at = ?
@@ -484,6 +627,7 @@ export class PrintQueueDO extends DurableObject {
       }
 
       if (sub === "" && request.method === "DELETE") {
+        this.sql.exec(`DELETE FROM job_chunks WHERE job_id = ?`, jobId);
         this.sql.exec(`DELETE FROM jobs WHERE id = ?`, jobId);
         return jsonResponse({ ok: true, job: existing });
       }
